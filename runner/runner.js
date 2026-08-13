@@ -302,17 +302,7 @@ function dedupeResources(resources) {
 
 async function fetchResource(resource, index) {
   if (resource.url.startsWith("data:")) {
-    const parsed = parseDataUrl(resource.url);
-    return {
-      ...resource,
-      ok: true,
-      status: 200,
-      mimeType: parsed.mimeType,
-      bytes: parsed.bytes,
-      dataUrl: resource.url,
-      htmlDataUrl: resource.url,
-      archivePath: resourceArchivePath(resource.url, index, resource.kind, parsed.mimeType)
-    };
+    return readDataUrlResource(resource, index);
   }
 
   const controller = new AbortController();
@@ -352,6 +342,43 @@ async function fetchResource(resource, index) {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function readDataUrlResource(resource, index) {
+  let parsed;
+  try {
+    parsed = parseDataUrl(resource.url);
+  } catch (error) {
+    parsed = { mimeType: "application/octet-stream", bytes: new Uint8Array(0), error: error.message };
+  }
+
+  const archivePath = resourceArchivePath(resource.url, index, resource.kind, parsed.mimeType);
+
+  if (parsed.error) {
+    appendLog(`Failed inline ${resource.kind || "resource"}: ${describeDataUrl(resource.url, parsed.mimeType)}\n  ${parsed.error}`);
+    return {
+      ...resource,
+      ok: false,
+      error: parsed.error,
+      mimeType: parsed.mimeType,
+      archivePath
+    };
+  }
+
+  return {
+    ...resource,
+    ok: true,
+    status: 200,
+    mimeType: parsed.mimeType,
+    bytes: parsed.bytes,
+    dataUrl: resource.url,
+    htmlDataUrl: resource.url,
+    archivePath
+  };
+}
+
+function describeDataUrl(url, mimeType) {
+  return `data:${mimeType} (${url.length} chars)`;
 }
 
 function prepareResourcesForExport(resources) {
@@ -666,11 +693,13 @@ function archiveBaseName(tab) {
 
 function resourceArchivePath(url, index, kind, mimeType = "") {
   let extension = "";
-  try {
-    const parsed = new URL(url);
-    extension = extensionFromPath(parsed.pathname);
-  } catch {
-    extension = "";
+  if (!url.startsWith("data:")) {
+    try {
+      const parsed = new URL(url);
+      extension = extensionFromPath(parsed.pathname);
+    } catch {
+      extension = "";
+    }
   }
 
   if (!extension) {
@@ -725,10 +754,24 @@ function extensionForMime(mimeType) {
       return ".webp";
     case "image/svg+xml":
       return ".svg";
+    case "image/x-icon":
+    case "image/vnd.microsoft.icon":
+      return ".ico";
     case "font/woff2":
+    case "application/font-woff2":
       return ".woff2";
     case "font/woff":
+    case "application/font-woff":
       return ".woff";
+    case "font/ttf":
+    case "application/x-font-ttf":
+    case "application/x-font-truetype":
+      return ".ttf";
+    case "font/otf":
+    case "application/x-font-opentype":
+      return ".otf";
+    case "application/vnd.ms-fontobject":
+      return ".eot";
     case "video/mp4":
       return ".mp4";
     case "audio/mpeg":
@@ -753,23 +796,61 @@ function guessMimeType(url) {
 }
 
 function parseDataUrl(url) {
-  const match = url.match(/^data:([^;,]+)?(;base64)?,(.*)$/s);
-  if (!match) {
+  const separatorIndex = url.indexOf(",");
+  if (separatorIndex < 0) {
     return {
       mimeType: "application/octet-stream",
-      bytes: new TextEncoder().encode(url)
+      bytes: new Uint8Array(0),
+      error: "Data URL is missing its payload separator."
     };
   }
 
-  const mimeType = match[1] || "text/plain";
-  const isBase64 = Boolean(match[2]);
-  const payload = match[3] || "";
-  const binary = isBase64 ? atob(payload) : decodeURIComponent(payload);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
+  const headerTokens = url.slice("data:".length, separatorIndex).split(";");
+  const mimeType = headerTokens[0].trim().toLowerCase() || "text/plain";
+  const isBase64 = headerTokens.slice(1).some((token) => token.trim().toLowerCase() === "base64");
+  const payload = url.slice(separatorIndex + 1);
+
+  return isBase64
+    ? { mimeType, ...decodeBase64Payload(payload) }
+    : { mimeType, bytes: decodeTextPayload(payload) };
+}
+
+function decodeBase64Payload(payload) {
+  // The payload stops where the base64 alphabet stops: drop the fragment and query so
+  // legacy suffixes such as the `?#iefix` embedded-opentype hack still decode, then
+  // repair whitespace wrapping, url-safe alphabets, percent-escapes, and padding.
+  const trimmed = payload.split("#")[0].split("?")[0];
+  const unescaped = trimmed.includes("%") ? decodePercentEncoding(trimmed) : trimmed;
+  const normalized = unescaped.replace(/-/g, "+").replace(/_/g, "/").replace(/[^A-Za-z0-9+/]/g, "");
+  if (!normalized && trimmed.trim()) {
+    return { bytes: new Uint8Array(0), error: "Base64 payload holds no decodable characters." };
   }
-  return { mimeType, bytes };
+
+  const usable = normalized.length % 4 === 1 ? normalized.slice(0, -1) : normalized;
+  const padded = `${usable}${"=".repeat((4 - (usable.length % 4)) % 4)}`;
+
+  try {
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+    return { bytes };
+  } catch (error) {
+    return { bytes: new Uint8Array(0), error: `Undecodable base64 payload: ${error.message}` };
+  }
+}
+
+function decodeTextPayload(payload) {
+  return new TextEncoder().encode(decodePercentEncoding(payload.split("#")[0]));
+}
+
+function decodePercentEncoding(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
 
 function bytesToDataUrl(bytes, mimeType) {
